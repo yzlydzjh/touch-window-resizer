@@ -13,9 +13,9 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("触屏窗口调节器")]
 [assembly: AssemblyDescription("触摸屏窗口边缘调节工具（通用窗口版）")]
 [assembly: AssemblyProduct("触屏窗口调节器")]
-[assembly: AssemblyVersion("1.2.0.0")]
-[assembly: AssemblyFileVersion("1.2.0.0")]
-[assembly: AssemblyInformationalVersion("1.2.0 通用窗口版")]
+[assembly: AssemblyVersion("1.2.1.0")]
+[assembly: AssemblyFileVersion("1.2.1.0")]
+[assembly: AssemblyInformationalVersion("1.2.1 通用窗口版")]
 
 internal static class Config
 {
@@ -85,6 +85,8 @@ internal sealed class TrayApp : ApplicationContext
 
 	private readonly NotifyIcon tray = new NotifyIcon();
 
+	private ContextMenuStrip menu;
+
 	private Icon appIcon;
 
 	private readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
@@ -105,7 +107,7 @@ internal sealed class TrayApp : ApplicationContext
 
 	public TrayApp()
 	{
-		ContextMenuStrip menu = new ContextMenuStrip();
+		menu = new ContextMenuStrip();
 		ToolStripMenuItem status = new ToolStripMenuItem("正在扫描可调节窗口…")
 		{
 			Name = "status",
@@ -144,14 +146,47 @@ internal sealed class TrayApp : ApplicationContext
 			Quit();
 		});
 
+		// 菜单一打开就把焦点交给菜单本身，避免 Win11 托盘溢出面板收起时
+		// 焦点先落到程序自己的隐藏窗口/边缘按钮上，导致菜单被误判为“失去焦点”而闪退。
+		menu.Opened += delegate
+		{
+			menu.BeginInvoke((MethodInvoker)delegate
+			{
+				FocusMenu();
+			});
+		};
+		menu.Closing += delegate(object sender, ToolStripDropDownClosingEventArgs e)
+		{
+			if (e.CloseReason != ToolStripDropDownCloseReason.AppFocusChange)
+			{
+				return;
+			}
+			// 只有焦点仍在本程序自己的窗口（隐藏消息窗口、边缘按钮、溢出面板）时才拦下关闭；
+			// 用户点到别的程序、任务栏或桌面时焦点在别的进程，菜单会照常关闭。
+			IntPtr fg = Win.GetForegroundWindow();
+			if (fg == IntPtr.Zero || !IsOwnWindow(fg) || fg == menu.Handle)
+			{
+				return;
+			}
+			e.Cancel = true;
+			menu.BeginInvoke((MethodInvoker)delegate
+			{
+				FocusMenu();
+			});
+		};
+
 		appIcon = LoadAppIcon();
 		tray.Icon = appIcon;
 		tray.Text = "触屏窗口调节器（通用窗口版）";
 		tray.ContextMenuStrip = menu;
 		tray.Visible = true;
-		tray.DoubleClick += delegate
+		// 左键单击也打开菜单（原版只有右键能开，Win11 下很容易以为图标没反应）。
+		tray.MouseClick += delegate(object sender, MouseEventArgs e)
 		{
-			Toggle(toggle);
+			if (e.Button == MouseButtons.Left && !menu.Visible)
+			{
+				ShowTrayMenu();
+			}
 		};
 
 		timer.Interval = 100;
@@ -184,6 +219,17 @@ internal sealed class TrayApp : ApplicationContext
 		// 托盘菜单/提示框打开时，前台窗口会变成程序自己的隐藏窗口；
 		// 此时沿用上一次的前台目标窗口，保证菜单操作后按钮仍能显示在正确的窗口上。
 		IntPtr active = fgIsTarget ? fg : (ownForeground ? lastForeground : IntPtr.Zero);
+
+		// 菜单打开期间，如果焦点被程序自己的隐藏窗口或边缘按钮抢走，
+		// 立刻交还给菜单：这样菜单能保持在前台，点菜单以外的地方才会正常关闭。
+		if (menu != null && menu.Visible)
+		{
+			IntPtr menuFg = Win.GetForegroundWindow();
+			if (menuFg != menu.Handle && (menuFg == IntPtr.Zero || IsOwnWindow(menuFg)))
+			{
+				FocusMenu();
+			}
+		}
 
 		if (allMode)
 		{
@@ -427,6 +473,51 @@ internal sealed class TrayApp : ApplicationContext
 		}
 	}
 
+	private void FocusMenu()
+	{
+		if (menu == null || !menu.Visible)
+		{
+			return;
+		}
+		try
+		{
+			Win.SetForegroundWindow(menu.Handle);
+		}
+		catch
+		{
+			// 前台锁定时可能失败，下一次 Tick 会再试。
+		}
+	}
+
+	private void ShowTrayMenu()
+	{
+		Point p = Cursor.Position;
+		Size size = menu.GetPreferredSize(Size.Empty);
+		Rectangle area = Screen.FromPoint(p).WorkingArea;
+		// 像系统右键菜单一样，出现在光标的左上方，并留出 7px 内边距，
+		// 这样快速双击托盘图标时第二下落在菜单边缘空白处，不会误触菜单项。
+		int x = p.X - size.Width;
+		int y = p.Y - size.Height + 7;
+		if (x < area.Left)
+		{
+			x = area.Left;
+		}
+		if (x + size.Width > area.Right)
+		{
+			x = area.Right - size.Width;
+		}
+		if (y < area.Top)
+		{
+			y = area.Top;
+		}
+		if (y + size.Height > area.Bottom)
+		{
+			y = area.Bottom - size.Height;
+		}
+		menu.Show(new Point(x, y));
+		FocusMenu();
+	}
+
 	private void Status()
 	{
 		if (tray.ContextMenuStrip == null)
@@ -551,7 +642,7 @@ internal sealed class TrayApp : ApplicationContext
 			"默认自动附着所有可调整大小的主要窗口（浏览器、资源管理器、Office/WPS、微信、QQ、钉钉、设置等）。\n" +
 			"桌面、任务栏、开始菜单、右键菜单、浮动工具面板、固定大小的对话框以及最小化的窗口会被自动忽略。\n\n" +
 			"如果目标窗口以管理员身份运行，请右键以管理员身份运行本工具，否则系统会阻止调整。\n\n" +
-			"托盘右键菜单：一键附着全部窗口、仅附着当前窗口、3 秒内选择任意窗口、隐藏四边按钮、退出。",
+			"托盘菜单（左键或右键点击托盘图标）：一键附着全部窗口、仅附着当前窗口、3 秒内选择任意窗口、隐藏/显示四边按钮、使用说明、退出。",
 			"触屏窗口调节器");
 	}
 
@@ -911,6 +1002,9 @@ internal static class Win
 
 	[DllImport("user32.dll")]
 	internal static extern IntPtr GetForegroundWindow();
+
+	[DllImport("user32.dll")]
+	internal static extern bool SetForegroundWindow(IntPtr h);
 
 	[DllImport("user32.dll")]
 	internal static extern IntPtr GetAncestor(IntPtr h, uint flags);
